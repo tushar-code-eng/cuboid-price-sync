@@ -44,7 +44,7 @@ NOTE ON THE UPLOAD ENDPOINT:
   and not fully documented publicly yet.
 """
 
-import csv, io, os, re, sys, time, random, requests
+import io, os, re, sys, time, random, requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -53,7 +53,7 @@ STORE_DOMAIN = "cuboidstore.com"
 STORE_NAME   = "Cuboid Nature Aquarium"
 TZ           = "America/New_York"
 MIN_PRODUCTS = 100
-PRICE_FILE_NAME = "cuboid-live-prices.csv"
+PRICE_FILE_NAME = "cuboid-live-prices.txt"
 
 # Fallback — used if homepage scrape fails for any field
 _STORE_FACTS_FALLBACK = {
@@ -168,26 +168,27 @@ def _variant_title(product: dict, variant: dict) -> str:
     return "Default" if t in ("", "Default Title") else t
 
 
-def build_price_csv(products: list[dict]) -> tuple[bytes, int, int]:
+def build_price_text(products: list[dict]) -> tuple[bytes, int, int]:
     """
-    Build a CSV with one row per variant, including the Variant ID and a
-    pre-built cart link (only for in-stock variants — out-of-stock cart
-    links 404, so we leave that column blank for them).
-    """
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow([
-        "Category", "Product", "Variant", "SKU", "Price",
-        "Available", "Variant ID", "Cart Link", "Product URL",
-    ])
+    Build a plain-text product listing as one labeled block per variant.
 
+    Format is optimized for the AI agent to parse reliably, not for human
+    skimming: each variant is a self-contained record (Product/Variant/
+    Price/etc. as labeled lines), separated by a blank line + "---". This
+    survives the Knowledge Base's chunking better than a table, since a
+    table row split across a chunk boundary becomes unreadable, whereas
+    a whole record either fits in a chunk or the chunker keeps it intact.
+
+    Out-of-stock variants get Cart Link: N/A (their links 404).
+    """
+    lines = []
     n_in = n_out = 0
     seen = set()
 
     for p in products:
         cat = p.get("product_type") or "Other"
         handle = p.get("handle", "")
-        product_url = f"https://{STORE_DOMAIN}/products/{handle}" if handle else ""
+        product_url = f"https://{STORE_DOMAIN}/products/{handle}" if handle else "N/A"
 
         for v in p.get("variants", []):
             try:
@@ -202,26 +203,27 @@ def build_price_csv(products: list[dict]) -> tuple[bytes, int, int]:
             seen.add(key)
 
             available = bool(v.get("available"))
-            cart_link = f"https://{STORE_DOMAIN}/cart/{variant_id}:1" if available else ""
+            cart_link = f"https://{STORE_DOMAIN}/cart/{variant_id}:1" if available else "N/A"
 
             if available:
                 n_in += 1
             else:
                 n_out += 1
 
-            writer.writerow([
-                cat,
-                p["title"].strip(),
-                _variant_title(p, v),
-                v.get("sku", ""),
-                price,
-                "Yes" if available else "No",
-                variant_id,
-                cart_link,
-                product_url,
-            ])
+            lines.append(
+                f"Product: {p['title'].strip()}\n"
+                f"Variant: {_variant_title(p, v)}\n"
+                f"Category: {cat}\n"
+                f"SKU: {v.get('sku', 'N/A')}\n"
+                f"Price: ${price}\n"
+                f"Available: {'Yes' if available else 'No'}\n"
+                f"Variant ID: {variant_id}\n"
+                f"Cart Link: {cart_link}\n"
+                f"Product URL: {product_url}\n"
+                f"---"
+            )
 
-    return buf.getvalue().encode("utf-8"), n_in, n_out
+    return "\n".join(lines).encode("utf-8"), n_in, n_out
 
 
 # ─── GHL — FAQ API ────────────────────────────────────────────────────────────
@@ -340,15 +342,20 @@ def ghl_delete_file(file_id: str) -> None:
     r.raise_for_status()
 
 
-def ghl_upload_file(csv_bytes: bytes) -> None:
-    """Upload the product CSV, replacing the previous one."""
+def ghl_upload_file(text_bytes: bytes) -> None:
+    """Upload the product listing as plain text, replacing the previous one.
+
+    NOTE: text/csv gets rejected by this endpoint with 415 Unsupported
+    Media Type. text/plain works, matching the doc formats (PDF/DOCX/TXT)
+    this endpoint is built for.
+    """
     old_files = ghl_list_files()
     print(f"  Deleting {len(old_files)} existing file(s) …")
     for f in old_files:
         ghl_delete_file(f["id"])
         time.sleep(0.3)
 
-    print(f"  Uploading {PRICE_FILE_NAME} ({len(csv_bytes):,} bytes) …")
+    print(f"  Uploading {PRICE_FILE_NAME} ({len(text_bytes):,} bytes) …")
     r = requests.post(
         f"{GHL_BASE}/knowledge-bases/files",
         headers=GHL_HDRS,   # no Content-Type — requests sets multipart boundary
@@ -357,7 +364,7 @@ def ghl_upload_file(csv_bytes: bytes) -> None:
             "knowledgeBaseId": GHL_KB_ID,
         },
         files={
-            "file": (PRICE_FILE_NAME, csv_bytes, "text/csv")
+            "file": (PRICE_FILE_NAME, text_bytes, "text/plain")
         },
         timeout=60,
     )
@@ -381,15 +388,15 @@ def main() -> None:
     print("\n── STEP 2: Scraping store info ──")
     store = fetch_store_info()
 
-    print("\n── STEP 3: Building product CSV ──")
-    csv_bytes, n_in, n_out = build_price_csv(products)
-    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  CSV size: {len(csv_bytes):,} bytes")
+    print("\n── STEP 3: Building product listing ──")
+    text_bytes, n_in, n_out = build_price_text(products)
+    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  File size: {len(text_bytes):,} bytes")
 
     print("\n── STEP 4: Syncing FAQs ──")
     ghl_sync_faqs(store, stamp)
 
-    print("\n── STEP 5: Uploading product table to GHL KB ──")
-    ghl_upload_file(csv_bytes)
+    print("\n── STEP 5: Uploading product listing to GHL KB ──")
+    ghl_upload_file(text_bytes)
 
     print(f"\n{'='*60}")
     print(f"  Done. KB updated:")
