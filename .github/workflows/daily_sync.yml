@@ -38,7 +38,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install dependencies
-        run: pip install requests
+        run: pip install requests python-docx
       - name: Run price sync
         env:
           GHL_API_KEY:     ${{ secrets.GHL_API_KEY }}
