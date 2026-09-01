@@ -1,7 +1,8 @@
 # .github/workflows/daily_sync.yml
 #
-# Runs every morning, fetches Cuboid Store products, builds a DOCX price list,
-# and pushes it directly into GHL Knowledge Base alongside fresh FAQ entries.
+# Runs every morning, fetches Cuboid Store products, builds a product CSV
+# (with variant IDs and cart links), and pushes it into GHL Knowledge Base
+# alongside fresh FAQ entries.
 #
 # ONE-TIME SETUP
 #   1. Push this repo to GitHub.
@@ -21,30 +22,23 @@
 #     https://cuboidstore.com/pages/faq
 #     https://cuboidstore.com/pages/terms-of-service
 #     https://cuboidstore.com/pages/privacy-policy
-
 name: Daily Price Sync → GHL KB
-
 on:
   schedule:
     - cron: '0 11 * * *'   # 11:00 UTC = 7:00 AM EST / 6:00 AM EDT
   workflow_dispatch:         # allow manual trigger from Actions tab
-
 jobs:
   sync:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
       - name: Install dependencies
-        run: pip install requests python-docx
-
+        run: pip install requests
       - name: Run price sync
         env:
           GHL_API_KEY:     ${{ secrets.GHL_API_KEY }}
