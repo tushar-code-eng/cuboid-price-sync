@@ -334,9 +334,7 @@ def ghl_list_files() -> list[dict]:
         timeout=30,
     )
     r.raise_for_status()
-    data = r.json()
-    print(f"  DEBUG raw list-files response: {data}")   # TEMPORARY — remove once fixed
-    return data.get("files", [])
+    return r.json().get("data", {}).get("files", [])
 
 
 def ghl_delete_file(file_id: str) -> None:
