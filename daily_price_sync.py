@@ -47,13 +47,14 @@ NOTE ON THE UPLOAD ENDPOINT:
 import io, os, re, sys, time, random, requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from docx import Document
 
 # ─── CONFIG ──────────────────────────────────────────────────────────────────
 STORE_DOMAIN = "cuboidstore.com"
 STORE_NAME   = "Cuboid Nature Aquarium"
 TZ           = "America/New_York"
 MIN_PRODUCTS = 100
-PRICE_FILE_NAME = "cuboid-live-prices.txt"
+PRICE_FILE_NAME = "cuboid-live-prices.docx"
 
 # Fallback — used if homepage scrape fails for any field
 _STORE_FACTS_FALLBACK = {
@@ -168,20 +169,24 @@ def _variant_title(product: dict, variant: dict) -> str:
     return "Default" if t in ("", "Default Title") else t
 
 
-def build_price_text(products: list[dict]) -> tuple[bytes, int, int]:
+def build_price_docx(products: list[dict], stamp: str) -> tuple[bytes, int, int]:
     """
-    Build a plain-text product listing as one labeled block per variant.
+    Build a DOCX product listing as one labeled block per variant.
 
-    Format is optimized for the AI agent to parse reliably, not for human
-    skimming: each variant is a self-contained record (Product/Variant/
-    Price/etc. as labeled lines), separated by a blank line + "---". This
-    survives the Knowledge Base's chunking better than a table, since a
-    table row split across a chunk boundary becomes unreadable, whereas
-    a whole record either fits in a chunk or the chunker keeps it intact.
+    Format is optimized for the AI agent to parse reliably: each variant
+    is a self-contained record (Product/Variant/Price/etc. as labeled
+    lines) separated by a "---" line. This survives the Knowledge Base's
+    chunking better than a table, since a whole record either fits in a
+    chunk or the chunker keeps it intact, whereas a table row split across
+    a chunk boundary becomes unreadable.
 
     Out-of-stock variants get Cart Link: N/A (their links 404).
     """
-    lines = []
+    doc = Document()
+    doc.add_heading(f"{STORE_NAME} — Live Product Listing", level=0)
+    doc.add_paragraph(f"Updated: {stamp}")
+    doc.add_paragraph("")
+
     n_in = n_out = 0
     seen = set()
 
@@ -210,20 +215,20 @@ def build_price_text(products: list[dict]) -> tuple[bytes, int, int]:
             else:
                 n_out += 1
 
-            lines.append(
-                f"Product: {p['title'].strip()}\n"
-                f"Variant: {_variant_title(p, v)}\n"
-                f"Category: {cat}\n"
-                f"SKU: {v.get('sku', 'N/A')}\n"
-                f"Price: ${price}\n"
-                f"Available: {'Yes' if available else 'No'}\n"
-                f"Variant ID: {variant_id}\n"
-                f"Cart Link: {cart_link}\n"
-                f"Product URL: {product_url}\n"
-                f"---"
-            )
+            doc.add_paragraph(f"Product: {p['title'].strip()}")
+            doc.add_paragraph(f"Variant: {_variant_title(p, v)}")
+            doc.add_paragraph(f"Category: {cat}")
+            doc.add_paragraph(f"SKU: {v.get('sku', 'N/A')}")
+            doc.add_paragraph(f"Price: ${price}")
+            doc.add_paragraph(f"Available: {'Yes' if available else 'No'}")
+            doc.add_paragraph(f"Variant ID: {variant_id}")
+            doc.add_paragraph(f"Cart Link: {cart_link}")
+            doc.add_paragraph(f"Product URL: {product_url}")
+            doc.add_paragraph("---")
 
-    return "\n".join(lines).encode("utf-8"), n_in, n_out
+    buf = io.BytesIO()
+    doc.save(buf)
+    return buf.getvalue(), n_in, n_out
 
 
 # ─── GHL — FAQ API ────────────────────────────────────────────────────────────
@@ -342,20 +347,15 @@ def ghl_delete_file(file_id: str) -> None:
     r.raise_for_status()
 
 
-def ghl_upload_file(text_bytes: bytes) -> None:
-    """Upload the product listing as plain text, replacing the previous one.
-
-    NOTE: text/csv gets rejected by this endpoint with 415 Unsupported
-    Media Type. text/plain works, matching the doc formats (PDF/DOCX/TXT)
-    this endpoint is built for.
-    """
+def ghl_upload_file(docx_bytes: bytes) -> None:
+    """Upload the product listing DOCX, replacing the previous one."""
     old_files = ghl_list_files()
     print(f"  Deleting {len(old_files)} existing file(s) …")
     for f in old_files:
         ghl_delete_file(f["id"])
         time.sleep(0.3)
 
-    print(f"  Uploading {PRICE_FILE_NAME} ({len(text_bytes):,} bytes) …")
+    print(f"  Uploading {PRICE_FILE_NAME} ({len(docx_bytes):,} bytes) …")
     r = requests.post(
         f"{GHL_BASE}/knowledge-bases/files",
         headers=GHL_HDRS,   # no Content-Type — requests sets multipart boundary
@@ -364,7 +364,11 @@ def ghl_upload_file(text_bytes: bytes) -> None:
             "knowledgeBaseId": GHL_KB_ID,
         },
         files={
-            "file": (PRICE_FILE_NAME, text_bytes, "text/plain")
+            "file": (
+                PRICE_FILE_NAME,
+                docx_bytes,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
         },
         timeout=60,
     )
@@ -388,15 +392,15 @@ def main() -> None:
     print("\n── STEP 2: Scraping store info ──")
     store = fetch_store_info()
 
-    print("\n── STEP 3: Building product listing ──")
-    text_bytes, n_in, n_out = build_price_text(products)
-    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  File size: {len(text_bytes):,} bytes")
+    print("\n── STEP 3: Building product listing DOCX ──")
+    docx_bytes, n_in, n_out = build_price_docx(products, stamp)
+    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  DOCX size: {len(docx_bytes):,} bytes")
 
     print("\n── STEP 4: Syncing FAQs ──")
     ghl_sync_faqs(store, stamp)
 
     print("\n── STEP 5: Uploading product listing to GHL KB ──")
-    ghl_upload_file(text_bytes)
+    ghl_upload_file(docx_bytes)
 
     print(f"\n{'='*60}")
     print(f"  Done. KB updated:")
