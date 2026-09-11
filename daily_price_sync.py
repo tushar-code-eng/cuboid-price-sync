@@ -54,7 +54,8 @@ STORE_DOMAIN = "cuboidstore.com"
 STORE_NAME   = "Cuboid Nature Aquarium"
 TZ           = "America/New_York"
 MIN_PRODUCTS = 100
-PRICE_FILE_NAME = "cuboid-live-prices.docx"
+PRICE_FILE_BASENAME = "cuboid-live-prices"
+CHUNK_SIZE   = 500   # variants per file — keeps each doc small enough for GHL to process
 
 # Fallback — used if homepage scrape fails for any field
 _STORE_FACTS_FALLBACK = {
@@ -169,24 +170,9 @@ def _variant_title(product: dict, variant: dict) -> str:
     return "Default" if t in ("", "Default Title") else t
 
 
-def build_price_docx(products: list[dict], stamp: str) -> tuple[bytes, int, int]:
-    """
-    Build a DOCX product listing as one labeled block per variant.
-
-    Format is optimized for the AI agent to parse reliably: each variant
-    is a self-contained record (Product/Variant/Price/etc. as labeled
-    lines) separated by a "---" line. This survives the Knowledge Base's
-    chunking better than a table, since a whole record either fits in a
-    chunk or the chunker keeps it intact, whereas a table row split across
-    a chunk boundary becomes unreadable.
-
-    Out-of-stock variants get Cart Link: N/A (their links 404).
-    """
-    doc = Document()
-    doc.add_heading(f"{STORE_NAME} — Live Product Listing", level=0)
-    doc.add_paragraph(f"Updated: {stamp}")
-    doc.add_paragraph("")
-
+def _collect_variant_records(products: list[dict]) -> tuple[list[dict], int, int]:
+    """Flatten products into one record per unique variant."""
+    records = []
     n_in = n_out = 0
     seen = set()
 
@@ -215,20 +201,65 @@ def build_price_docx(products: list[dict], stamp: str) -> tuple[bytes, int, int]
             else:
                 n_out += 1
 
-            doc.add_paragraph(f"Product: {p['title'].strip()}")
-            doc.add_paragraph(f"Variant: {_variant_title(p, v)}")
-            doc.add_paragraph(f"Category: {cat}")
-            doc.add_paragraph(f"SKU: {v.get('sku', 'N/A')}")
-            doc.add_paragraph(f"Price: ${price}")
-            doc.add_paragraph(f"Available: {'Yes' if available else 'No'}")
-            doc.add_paragraph(f"Variant ID: {variant_id}")
-            doc.add_paragraph(f"Cart Link: {cart_link}")
-            doc.add_paragraph(f"Product URL: {product_url}")
-            doc.add_paragraph("---")
+            records.append({
+                "product": p["title"].strip(),
+                "variant": _variant_title(p, v),
+                "category": cat,
+                "sku": v.get("sku", "N/A"),
+                "price": price,
+                "available": "Yes" if available else "No",
+                "variant_id": variant_id,
+                "cart_link": cart_link,
+                "product_url": product_url,
+            })
+
+    return records, n_in, n_out
+
+
+def _records_to_docx(records: list[dict], stamp: str, part: int, total_parts: int) -> bytes:
+    doc = Document()
+    title = f"{STORE_NAME} — Live Product Listing (Part {part} of {total_parts})"
+    doc.add_heading(title, level=0)
+    doc.add_paragraph(f"Updated: {stamp}")
+    doc.add_paragraph("")
+
+    for r in records:
+        doc.add_paragraph(f"Product: {r['product']}")
+        doc.add_paragraph(f"Variant: {r['variant']}")
+        doc.add_paragraph(f"Category: {r['category']}")
+        doc.add_paragraph(f"SKU: {r['sku']}")
+        doc.add_paragraph(f"Price: ${r['price']}")
+        doc.add_paragraph(f"Available: {r['available']}")
+        doc.add_paragraph(f"Variant ID: {r['variant_id']}")
+        doc.add_paragraph(f"Cart Link: {r['cart_link']}")
+        doc.add_paragraph(f"Product URL: {r['product_url']}")
+        doc.add_paragraph("---")
 
     buf = io.BytesIO()
     doc.save(buf)
-    return buf.getvalue(), n_in, n_out
+    return buf.getvalue()
+
+
+def build_price_docx_chunks(products: list[dict], stamp: str) -> tuple[list[tuple[str, bytes]], int, int]:
+    """
+    Build multiple smaller DOCX files instead of one giant one — GHL's
+    document processor times out on very large files (~4,700+ variants
+    in one doc), so this splits into CHUNK_SIZE-variant pieces instead.
+
+    Returns a list of (filename, docx_bytes) pairs, plus in/out-of-stock counts.
+    """
+    records, n_in, n_out = _collect_variant_records(products)
+
+    chunks = [records[i:i + CHUNK_SIZE] for i in range(0, len(records), CHUNK_SIZE)]
+    total_parts = len(chunks)
+
+    files = []
+    for i, chunk in enumerate(chunks, start=1):
+        filename = f"{PRICE_FILE_BASENAME}-part{i}.docx"
+        docx_bytes = _records_to_docx(chunk, stamp, i, total_parts)
+        files.append((filename, docx_bytes))
+
+    return files, n_in, n_out
 
 
 # ─── GHL — FAQ API ────────────────────────────────────────────────────────────
@@ -347,33 +378,35 @@ def ghl_delete_file(file_id: str) -> None:
     r.raise_for_status()
 
 
-def ghl_upload_file(docx_bytes: bytes) -> None:
-    """Upload the product listing DOCX, replacing the previous one."""
+def ghl_upload_files(chunks: list[tuple[str, bytes]]) -> None:
+    """Delete all existing files, then upload each chunk as its own document."""
     old_files = ghl_list_files()
     print(f"  Deleting {len(old_files)} existing file(s) …")
     for f in old_files:
         ghl_delete_file(f["id"])
         time.sleep(0.3)
 
-    print(f"  Uploading {PRICE_FILE_NAME} ({len(docx_bytes):,} bytes) …")
-    r = requests.post(
-        f"{GHL_BASE}/knowledge-bases/files",
-        headers=GHL_HDRS,   # no Content-Type — requests sets multipart boundary
-        data={
-            "locationId":      GHL_LOCATION_ID,
-            "knowledgeBaseId": GHL_KB_ID,
-        },
-        files={
-            "file": (
-                PRICE_FILE_NAME,
-                docx_bytes,
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            )
-        },
-        timeout=60,
-    )
-    r.raise_for_status()
-    print(f"  Upload successful — status {r.status_code}")
+    for filename, docx_bytes in chunks:
+        print(f"  Uploading {filename} ({len(docx_bytes):,} bytes) …")
+        r = requests.post(
+            f"{GHL_BASE}/knowledge-bases/files",
+            headers=GHL_HDRS,   # no Content-Type — requests sets multipart boundary
+            data={
+                "locationId":      GHL_LOCATION_ID,
+                "knowledgeBaseId": GHL_KB_ID,
+            },
+            files={
+                "file": (
+                    filename,
+                    docx_bytes,
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+            timeout=60,
+        )
+        r.raise_for_status()
+        print(f"    → status {r.status_code}")
+        time.sleep(1)   # brief pause between uploads
 
 
 # ─── MAIN ─────────────────────────────────────────────────────────────────────
@@ -392,20 +425,21 @@ def main() -> None:
     print("\n── STEP 2: Scraping store info ──")
     store = fetch_store_info()
 
-    print("\n── STEP 3: Building product listing DOCX ──")
-    docx_bytes, n_in, n_out = build_price_docx(products, stamp)
-    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  DOCX size: {len(docx_bytes):,} bytes")
+    print("\n── STEP 3: Building product listing DOCX (chunked) ──")
+    chunks, n_in, n_out = build_price_docx_chunks(products, stamp)
+    total_size = sum(len(b) for _, b in chunks)
+    print(f"  In stock: {n_in}  |  Out of stock: {n_out}  |  {len(chunks)} file(s)  |  Total size: {total_size:,} bytes")
 
     print("\n── STEP 4: Syncing FAQs ──")
     ghl_sync_faqs(store, stamp)
 
     print("\n── STEP 5: Uploading product listing to GHL KB ──")
-    ghl_upload_file(docx_bytes)
+    ghl_upload_files(chunks)
 
     print(f"\n{'='*60}")
     print(f"  Done. KB updated:")
     print(f"  • 2 FAQs  — store info + agent rules (incl. invoice instructions)")
-    print(f"  • 1 Table — {PRICE_FILE_NAME} ({n_in} in-stock, {n_out} out-of-stock)")
+    print(f"  • {len(chunks)} File(s) — {n_in} in-stock, {n_out} out-of-stock variants total")
     print(f"  • Web Crawler sources unchanged (manual, policy pages)")
     print(f"{'='*60}\n")
 
